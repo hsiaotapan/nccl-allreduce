@@ -1,11 +1,3 @@
 
-## 性能指标
+### 自动 Benchmark
 
-- **AlgBW** (Algorithm Bandwidth): DataSize / Time
-- **BusBW** (Bus Bandwidth): AlgBW * 2*(N-1)/N，反映实际链路利用率
-
-## 注意事项
-
-- 单卡多进程版本需要 GPU 支持 CUDA IPC（Compute Capability >= 3.0）
-- 多卡版本需要 P2P access 支持（同一 PCIe root complex 或 NVLink）
-- NCCL benchmark 需要安装 NCCL 库（`apt install libnccl-dev`）

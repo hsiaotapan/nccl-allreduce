@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <pthread.h>
 #include <sys/time.h>
+#include <math.h>
 
 #define CHECK_CUDA(call)                                                         \
     do {                                                                          \
@@ -57,31 +58,44 @@ void* nccl_bench_thread(void* arg) {
         CHECK_CUDA(cudaStreamSynchronize(a->stream));
     }
 
-    // Benchmark
-    struct timeval t0, t1;
+    // Benchmark — use cuda events for precise timing
+    cudaEvent_t start, stop;
+    CHECK_CUDA(cudaEventCreate(&start));
+    CHECK_CUDA(cudaEventCreate(&stop));
+
     CHECK_CUDA(cudaStreamSynchronize(a->stream));
-    gettimeofday(&t0, NULL);
+    CHECK_CUDA(cudaEventRecord(start, a->stream));
 
     for (int i = 0; i < a->bench_iters; i++) {
         CHECK_NCCL(ncclAllReduce(d_sendbuf, d_recvbuf, a->count,
                     ncclFloat, ncclSum, a->comm, a->stream));
     }
+
+    CHECK_CUDA(cudaEventRecord(stop, a->stream));
     CHECK_CUDA(cudaStreamSynchronize(a->stream));
-    gettimeofday(&t1, NULL);
 
-    *a->elapsed_ms = ((t1.tv_sec - t0.tv_sec) * 1000.0 +
-                      (t1.tv_usec - t0.tv_usec) / 1000.0) / a->bench_iters;
+    float total_ms;
+    CHECK_CUDA(cudaEventElapsedTime(&total_ms, start, stop));
+    *a->elapsed_ms = (double)total_ms / a->bench_iters;
 
-    // Verify
+    // Verify correctness
     CHECK_CUDA(cudaMemcpy(h_buf, d_recvbuf, a->count * sizeof(float), cudaMemcpyDeviceToHost));
     float expected = (float)(a->num_ranks * (a->num_ranks + 1)) / 2.0f;
     int errors = 0;
-    for (int i = 0; i < a->count && i < 100; i++) {
-        if (fabsf(h_buf[i] - expected) > 1e-3f) errors++;
+    for (int i = 0; i < a->count; i++) {
+        if (fabsf(h_buf[i] - expected) > 1e-3f) {
+            errors++;
+            if (errors <= 3) {
+                printf("GPU %d: mismatch at [%d]: got %f, expected %f\n",
+                       a->rank, i, h_buf[i], expected);
+            }
+        }
     }
     if (errors > 0)
-        printf("GPU %d: NCCL verification FAILED\n", a->rank);
+        printf("GPU %d: NCCL verification FAILED (%d errors)\n", a->rank, errors);
 
+    CHECK_CUDA(cudaEventDestroy(start));
+    CHECK_CUDA(cudaEventDestroy(stop));
     CHECK_CUDA(cudaFree(d_sendbuf));
     CHECK_CUDA(cudaFree(d_recvbuf));
     free(h_buf);
@@ -94,16 +108,17 @@ int main(int argc, char** argv) {
 
     int num_ranks = num_gpus;
     int count = 4 * 1024 * 1024;
-    int warmup = 10;
+    int warmup = 20;
     int iters = 100;
 
     if (argc > 1) num_ranks = atoi(argv[1]);
     if (argc > 2) count = atoi(argv[2]);
     if (argc > 3) iters = atoi(argv[3]);
+    if (num_ranks <= 0) num_ranks = num_gpus;
     if (num_ranks > num_gpus) num_ranks = num_gpus;
 
-    printf("NCCL Benchmark: %d GPUs, %d floats (%.2f MB), %d iterations\n",
-           num_ranks, count, count * sizeof(float) / (1024.0f * 1024.0f), iters);
+    printf("NCCL Benchmark: %d GPUs, %d floats (%.2f MB), %d warmup, %d iterations\n",
+           num_ranks, count, count * sizeof(float) / (1024.0f * 1024.0f), warmup, iters);
 
     // Create NCCL communicators
     ncclComm_t comms[8];
@@ -130,16 +145,18 @@ int main(int argc, char** argv) {
         pthread_join(threads[r], NULL);
     }
 
-    double avg_ms = 0;
-    for (int r = 0; r < num_ranks; r++) avg_ms += elapsed[r];
-    avg_ms /= num_ranks;
+    // Use max time (bottleneck determines throughput)
+    double max_ms = 0;
+    for (int r = 0; r < num_ranks; r++) {
+        if (elapsed[r] > max_ms) max_ms = elapsed[r];
+    }
 
     double data_size_gb = (double)count * sizeof(float) / (1024.0 * 1024.0 * 1024.0);
-    double algbw = data_size_gb / (avg_ms / 1000.0);
+    double algbw = data_size_gb / (max_ms / 1000.0);
     double busbw = algbw * 2.0 * (num_ranks - 1) / num_ranks;
 
-    printf("\nNCCL AllReduce: %.3f ms avg, AlgBW: %.2f GB/s, BusBW: %.2f GB/s\n",
-           avg_ms, algbw, busbw);
+    printf("\nNCCL AllReduce: %.3f ms, AlgBW: %.2f GB/s, BusBW: %.2f GB/s\n",
+           max_ms, algbw, busbw);
 
     // Cleanup
     for (int i = 0; i < num_ranks; i++) {

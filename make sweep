@@ -1,0 +1,28 @@
+
+## 性能指标
+
+- **AlgBW** (Algorithm Bandwidth): `DataSize / Time`
+- **BusBW** (Bus Bandwidth): `AlgBW * 2*(N-1)/N`
+
+理想情况下 BusBW 应接近硬件峰值：
+- NVLink (A100): ~600 GB/s bidirectional
+- PCIe Gen4 x16: ~32 GB/s per direction
+
+## 依赖
+
+- CUDA Toolkit >= 11.0
+- NCCL (仅 `nccl_benchmark` 需要): `apt install libnccl-dev`
+- 多卡版本需要 P2P access 支持
+
+## 已知限制
+
+- 最大 8 ranks
+- 仅支持 float32 + sum
+- 未做 pipeline/overlap 优化（通信与计算未重叠）
+
+## TODO
+
+- [ ] Pipeline: 多 stream overlap memcpy + reduce kernel
+- [ ] Kernel fusion: reduce + copy 合并减少 launch overhead
+- [ ] 支持 fp16/bf16
+- [ ] Tree AllReduce 对比
