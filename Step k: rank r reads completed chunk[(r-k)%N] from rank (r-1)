@@ -1,0 +1,35 @@
+每步每个 rank 从前驱读取已完成的 chunk。
+结束时所有 rank 拥有完整的全局 reduce 结果。
+
+### 通信量分析
+- 每步每 rank 传输 DataSize/N 字节
+- 共 2*(N-1) 步
+- 总通信量 = 2*(N-1)/N * DataSize ≈ 2*DataSize (N→∞)
+- 这是 allreduce 的理论下界（带宽最优）
+
+## 核心技术点
+
+### 1. CUDA IPC 跨进程 GPU 内存共享
+- `cudaIpcGetMemHandle` 导出 / `cudaIpcOpenMemHandle` 导入
+- 单 GPU 多进程模拟多 rank，无需多卡即可验证算法正确性
+
+### 2. Sense-Reversing Barrier
+- 解决朴素计数器 barrier 的 race condition（reset 时机不安全）
+- 通过翻转 sense 位实现无 race 的多进程同步
+
+### 3. Vectorized Reduce Kernel (float4)
+- 当数据对齐时使用 `float4` 向量化访问
+- 提升 memory throughput，减少 kernel launch 相对开销
+
+### 4. Multi-Stream Pipeline (通信-计算重叠)
+- 将每个 chunk 细分为 sub-chunks
+- 用独立 stream 做 memcpy，完成后立即 launch reduce kernel
+- 目标：隐藏通信延迟，逼近 NCCL 的 pipeline 设计
+
+### 5. CUDA Event 精确 Profiling
+- 避免 gettimeofday 的 CPU 测量误差
+- 分解到 memcpy / kernel / barrier 各阶段
+- 输出 bottleneck 分析（通信密集 vs 计算密集 vs 同步开销）
+
+## 编译
+

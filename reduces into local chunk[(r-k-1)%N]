@@ -1,0 +1,4 @@
+每步每个 rank 从环上前驱读取一个 chunk，与本地 reduce。
+结束时每个 rank 拥有一个 chunk 的全局 reduce 结果。
+
+### Phase 2: Allgather (N-1 步)

@@ -1,0 +1,36 @@
+
+## 性能指标
+
+| 指标 | 公式 | 含义 |
+|------|------|------|
+| AlgBW | DataSize / Time | 算法带宽 |
+| BusBW | AlgBW * 2*(N-1)/N | 链路利用率（可直接对比硬件峰值） |
+
+硬件参考峰值：
+- NVLink (A100): ~600 GB/s bidirectional
+- PCIe Gen4 x16: ~32 GB/s per direction
+- PCIe Gen5 x16: ~64 GB/s per direction
+
+## 与 NCCL 的差距分析
+
+| 维度 | 本实现 | NCCL |
+|------|--------|------|
+| 算法 | Ring (bandwidth-optimal) | Ring + Tree (latency-optimal for small msg) |
+| Pipeline | 基础 sub-chunk | 多级 pipeline + 双缓冲 |
+| Kernel | 独立 reduce kernel | Fused copy+reduce, LL/LL128 protocol |
+| 传输 | cudaMemcpyPeer | 自定义 CUDA kernel 直接 RDMA |
+| 调度 | pthread barrier | 异步信号 + GPU-side polling |
+
+## 依赖
+
+- CUDA Toolkit >= 11.0
+- NCCL (仅 `nccl_benchmark` 需要): `apt install libnccl-dev`
+- 多卡版本需要 P2P access 支持
+
+## TODO
+
+- [ ] Double-buffering: 用两组 tmp buffer 实现真正的 memcpy+reduce overlap
+- [ ] GPU-side barrier: 用 `cuda::atomic` 替代 CPU barrier 减少同步开销
+- [ ] Low-Latency protocol: 对小消息用 LL (8-byte packet) 模拟 NCCL 的 LL 协议
+- [ ] Tree AllReduce: 对小消息延迟更优
+- [ ] 支持 fp16/bf16 + mixed precision reduce

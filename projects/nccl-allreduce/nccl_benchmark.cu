@@ -58,7 +58,7 @@ void* nccl_bench_thread(void* arg) {
         CHECK_CUDA(cudaStreamSynchronize(a->stream));
     }
 
-    // Benchmark — use cuda events for precise timing
+    // Benchmark with CUDA events
     cudaEvent_t start, stop;
     CHECK_CUDA(cudaEventCreate(&start));
     CHECK_CUDA(cudaEventCreate(&stop));
@@ -78,7 +78,7 @@ void* nccl_bench_thread(void* arg) {
     CHECK_CUDA(cudaEventElapsedTime(&total_ms, start, stop));
     *a->elapsed_ms = (double)total_ms / a->bench_iters;
 
-    // Verify correctness
+    // Verify
     CHECK_CUDA(cudaMemcpy(h_buf, d_recvbuf, a->count * sizeof(float), cudaMemcpyDeviceToHost));
     float expected = (float)(a->num_ranks * (a->num_ranks + 1)) / 2.0f;
     int errors = 0;
@@ -117,7 +117,8 @@ int main(int argc, char** argv) {
     if (num_ranks <= 0) num_ranks = num_gpus;
     if (num_ranks > num_gpus) num_ranks = num_gpus;
 
-    printf("NCCL Benchmark: %d GPUs, %d floats (%.2f MB), %d warmup, %d iterations\n",
+    printf("=== NCCL AllReduce Benchmark ===\n");
+    printf("GPUs: %d, Elements: %d, Data: %.2f MB, Warmup: %d, Iters: %d\n",
            num_ranks, count, count * sizeof(float) / (1024.0f * 1024.0f), warmup, iters);
 
     // Create NCCL communicators
@@ -125,6 +126,12 @@ int main(int argc, char** argv) {
     int devs[8];
     for (int i = 0; i < num_ranks; i++) devs[i] = i;
     CHECK_NCCL(ncclCommInitAll(comms, num_ranks, devs));
+
+    // Print NCCL version
+    int nccl_version;
+    ncclGetVersion(&nccl_version);
+    printf("NCCL version: %d.%d.%d\n\n",
+           nccl_version / 10000, (nccl_version % 10000) / 100, nccl_version % 100);
 
     // Create streams
     cudaStream_t streams[8];
@@ -145,7 +152,6 @@ int main(int argc, char** argv) {
         pthread_join(threads[r], NULL);
     }
 
-    // Use max time (bottleneck determines throughput)
     double max_ms = 0;
     for (int r = 0; r < num_ranks; r++) {
         if (elapsed[r] > max_ms) max_ms = elapsed[r];
@@ -155,8 +161,10 @@ int main(int argc, char** argv) {
     double algbw = data_size_gb / (max_ms / 1000.0);
     double busbw = algbw * 2.0 * (num_ranks - 1) / num_ranks;
 
-    printf("\nNCCL AllReduce: %.3f ms, AlgBW: %.2f GB/s, BusBW: %.2f GB/s\n",
-           max_ms, algbw, busbw);
+    printf("=== Results ===\n");
+    printf("Latency: %.3f ms (per iteration, max across ranks)\n", max_ms);
+    printf("AlgBW:   %.2f GB/s\n", algbw);
+    printf("BusBW:   %.2f GB/s\n", busbw);
 
     // Cleanup
     for (int i = 0; i < num_ranks; i++) {
