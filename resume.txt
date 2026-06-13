@@ -6,9 +6,9 @@
 
 13 年分布式存储与 EDA 算法开发优化经验，精通 C/C++ 系统级开发与计算机体系结构。
 具备 RDMA (RoCEv2) 高速网络、软硬件协同调优及大规模数值计算能力。
-理解 Transformer 模型结构与训练推理全流程，掌握分布式训练基本原理与推理优化技术。
-理解深度学习框架底层设计（CMU 10-714 Deep Learning Systems）。
-具备 vLLM 部署与推理性能分析经验，理解 CUDA 算子优化基础概念。
+理解 Transformer 模型结构与训练推理全流程，掌握分布式训练通信原理（TP/DP/PP/EP）与推理优化技术。
+完成 CMU 10-714 Deep Learning Systems 课程，理解深度学习框架底层 Tensor/Autograd/算子调度设计。
+从零实现 Ring AllReduce（CUDA IPC + 多卡 P2P），对标 NCCL 做性能分析，理解 collective communication 内部机制。
 致力于将底层系统与高性能网络优化方法论迁移至 AI 训练/推理基础设施，追求极致性能。
 持续跟踪大模型前沿架构，理解其设计思想与系统级影响。
 
@@ -18,14 +18,13 @@
 
 AI & 高性能计算
 
-																理解 Transformer 模型结构与训练推理全流程，掌握分布式训练基本原理与推理优化技术
-
-理解深度学习框架底层设计（CMU 10-714 Deep Learning Systems）
-
-具备 vLLM 部署与推理性能分析经验，理解 CUDA 算子优化基础概念
-
+CUDA 编程实战：grid/block/warp 调度模型、shared memory tiling、vectorized memory access (float4)、multi-stream pipeline、CUDA Event profiling
+从零实现 Ring AllReduce collective communication：scatter-reduce + allgather 两阶段，CUDA IPC 跨进程通信 + cudaMemcpyPeer 多卡 P2P
+对标 NCCL 官方实现做 BusBW 对比分析，理解 NCCL 内部 Ring/Tree 算法选择、LL/Simple protocol、channel 抽象
+理解 Transformer 模型结构与训练推理全流程，掌握分布式训练通信原理（Data/Tensor/Pipeline/Expert Parallelism）
+完成 CMU 10-714 Deep Learning Systems 课程（Tensor、Autograd、算子调度、GPU backend）
+具备 vLLM 部署与推理性能分析经验
 RDMA (RoCEv2) 高速网络与拥塞控制（DCQCN）
-
 基于强化学习的网络拥塞控制自动调优（美国专利）
 
 系统与网络
@@ -40,7 +39,7 @@ RDMA (RoCEv2) 高速网络与拥塞控制（DCQCN）
 
 调试与观测
 
-bpftrace、gdb、kgdb、crash、perf、fio、iperf、tcpdump、valgrind、sar
+bpftrace、gdb、kgdb、crash、perf、fio、iperf、tcpdump、valgrind、sar、nsys、ncu
 
 语言与国际化
 
@@ -76,11 +75,23 @@ bpftrace、gdb、kgdb、crash、perf、fio、iperf、tcpdump、valgrind、sar
 
 定制化修改 Mellanox CX4/CX6 驱动，解决 RDMA QP 双端口分布不均问题，有效带宽提升 20%
 
-基于 Keras 构建 Double DQN 强化学习智能体，实现 DCQCN 参数自动化配置，3 次迭代收敛至最优带宽（美国专利一篇）
+基于 Keras 构建 Double DQN 强化学习智能体，实现 RoCEv2 DCQCN 参数自动化配置，3 次迭代收敛至最优带宽利用率（美国专利一篇）
 
 构建全栈性能观测工具集（Python + bpftrace），实现 I/O 全链路延迟分解与瓶颈定位
 
 
+
+项目经历
+
+Ring AllReduce 实现与 NCCL 性能对标
+
+从零实现 Ring AllReduce collective communication（scatter-reduce + allgather 两阶段）
+单机多进程版本：fork + CUDA IPC（cudaIpcGetMemHandle）+ sense-reversing barrier + CUDA Event 精确 profiling
+多卡版本：pthread + cudaMemcpyPeer P2P 直传 + multi-stream pipeline（通信-计算重叠）
+实现 vectorized float4 reduce kernel，对齐时内存吞吐提升接近 4x
+基于 CUDA Event 做全链路性能分解（memcpy / kernel / barrier），输出 bottleneck 百分比分析
+对标 NCCL 官方 AllReduce，分析 BusBW vs message size 曲线，定量解释性能差距来源
+技术栈：CUDA C++、CUDA IPC、cudaMemcpyPeer、NCCL、pthread barrier、Linux shared memory (mmap)
 
 
 
