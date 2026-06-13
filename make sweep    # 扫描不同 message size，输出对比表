@@ -16,21 +16,34 @@
 | 维度 | 本实现 | NCCL |
 |------|--------|------|
 | 算法 | Ring (bandwidth-optimal) | Ring + Tree (latency-optimal for small msg) |
-| Pipeline | 基础 sub-chunk | 多级 pipeline + 双缓冲 |
+| Pipeline | 基础 sub-chunk pipeline | 多级 pipeline + 双缓冲 + channel 并行 |
 | Kernel | 独立 reduce kernel | Fused copy+reduce, LL/LL128 protocol |
-| 传输 | cudaMemcpyPeer | 自定义 CUDA kernel 直接 RDMA |
-| 调度 | pthread barrier | 异步信号 + GPU-side polling |
+| 传输 | cudaMemcpyPeer (runtime API) | 自定义 CUDA kernel 直接操作 NVLink/RDMA |
+| 同步 | pthread barrier (CPU) | GPU-side flag polling (zero CPU involvement) |
+| 小消息 | kernel launch overhead 大 | LL protocol: 8B packet inline reduce |
+
+### 预期性能差距
+- **大消息 (>1MB)**: 本实现应达到 NCCL 60-80% BusBW（算法相同，差距来自 fused kernel 和异步 signaling）
+- **小消息 (<64KB)**: 本实现可能慢 5-10x（kernel launch overhead + CPU barrier 延迟主导）
 
 ## 依赖
 
 - CUDA Toolkit >= 11.0
 - NCCL (仅 `nccl_benchmark` 需要): `apt install libnccl-dev`
-- 多卡版本需要 P2P access 支持
+- 多卡版本需要 P2P access 支持（同一 PCIe root complex 或 NVLink）
+
+## 已知限制
+
+- 最大 8 ranks
+- 仅支持 float32 + sum
+- Pipeline 未实现真正的 compute-communication overlap（当前 sub-chunk 内仍是串行 copy→reduce）
+- CPU-side barrier 是主要同步瓶颈
 
 ## TODO
 
-- [ ] Double-buffering: 用两组 tmp buffer 实现真正的 memcpy+reduce overlap
-- [ ] GPU-side barrier: 用 `cuda::atomic` 替代 CPU barrier 减少同步开销
-- [ ] Low-Latency protocol: 对小消息用 LL (8-byte packet) 模拟 NCCL 的 LL 协议
-- [ ] Tree AllReduce: 对小消息延迟更优
+- [ ] Double-buffering: 用两组 tmp buffer + CUDA event 依赖实现真正的 memcpy 与 reduce overlap
+- [ ] GPU-side barrier: 用 `cuda::atomic` 或 flag polling 替代 CPU barrier
+- [ ] Low-Latency protocol: 对小消息用 8-byte inline reduce 模拟 NCCL LL 协议
+- [ ] Tree AllReduce: 对小消息延迟更优（O(log N) vs O(N)）
 - [ ] 支持 fp16/bf16 + mixed precision reduce
+- [ ] Multi-channel: 多 ring 并行利用全部 NVLink/PCIe 带宽

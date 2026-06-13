@@ -19,10 +19,10 @@
 
 ### 3. Vectorized Reduce Kernel (float4)
 - 当数据对齐时使用 `float4` 向量化访问
-- 提升 memory throughput，减少 kernel launch 相对开销
+- 单指令处理 4 个 float，提升 memory throughput 接近 4x（带宽受限场景）
 
 ### 4. Multi-Stream Pipeline (通信-计算重叠)
-- 将每个 chunk 细分为 sub-chunks
+- 将每个 chunk 细分为 sub-chunks（可配置 pipeline depth）
 - 用独立 stream 做 memcpy，完成后立即 launch reduce kernel
 - 目标：隐藏通信延迟，逼近 NCCL 的 pipeline 设计
 
