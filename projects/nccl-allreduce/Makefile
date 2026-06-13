@@ -25,16 +25,39 @@ bench: all
 	./nccl_benchmark 0 4194304 100
 
 sweep: multi_gpu_ring nccl_benchmark
-	@printf "%-12s %-10s %-10s %-10s %-10s %-10s\n" "Size(B)" "Custom_ms" "NCCL_ms" "Custom_BW" "NCCL_BW" "Ratio"
-	@for size in 1024 4096 16384 65536 262144 1048576 4194304 16777216; do \
-		custom_ms=$$(./multi_gpu_ring 0 $$size 4 2>&1 | grep "Time (max)" | awk '{print $$3}'); \
-		custom_bw=$$(./multi_gpu_ring 0 $$size 4 2>&1 | grep "BusBW" | awk '{print $$2}'); \
-		nccl_ms=$$(./nccl_benchmark 0 $$size 100 2>&1 | grep "Latency" | awk '{print $$2}'); \
-		nccl_bw=$$(./nccl_benchmark 0 $$size 100 2>&1 | grep "BusBW" | awk '{print $$2}'); \
-		printf "%-12d %-10s %-10s %-10s %-10s\n" $$(($$size * 4)) "$$custom_ms" "$$nccl_ms" "$$custom_bw" "$$nccl_bw"; \
+	@echo "=== Bandwidth Sweep: Custom Ring vs NCCL ==="
+	@printf "%-12s %-12s %-12s %-12s %-12s %-8s\n" "Size(B)" "Custom(ms)" "NCCL(ms)" "Custom_BW" "NCCL_BW" "Ratio"
+	@printf "%-12s %-12s %-12s %-12s %-12s %-8s\n" "--------" "----------" "--------" "---------" "-------" "-----"
+	@for size in 256 1024 4096 16384 65536 262144 1048576 4194304 16777216; do \
+		c_out=$$(./multi_gpu_ring 0 $$size 4 2>&1); \
+		c_ms=$$(echo "$$c_out" | grep "Time (max)" | awk '{print $$3}'); \
+		c_bw=$$(echo "$$c_out" | grep "BusBW" | awk '{print $$2}'); \
+		n_out=$$(./nccl_benchmark 0 $$size 100 2>&1); \
+		n_ms=$$(echo "$$n_out" | grep "Latency" | awk '{print $$2}'); \
+		n_bw=$$(echo "$$n_out" | grep "BusBW" | awk '{print $$2}'); \
+		if [ -n "$$c_bw" ] && [ -n "$$n_bw" ]; then \
+			ratio=$$(echo "$$c_bw $$n_bw" | awk '{if($$2>0) printf "%.1f%%", $$1/$$2*100; else print "N/A"}'); \
+		else \
+			ratio="N/A"; \
+		fi; \
+		printf "%-12d %-12s %-12s %-12s %-12s %-8s\n" $$(($$size * 4)) "$${c_ms:-N/A}" "$${n_ms:-N/A}" "$${c_bw:-N/A}" "$${n_bw:-N/A}" "$$ratio"; \
+	done
+
+sweep-ipc: ring_allreduce
+	@echo "=== Single-GPU IPC Sweep (4 ranks) ==="
+	@printf "%-12s %-12s %-12s %-12s %-12s %-12s\n" "Size(B)" "Time(ms)" "BusBW" "Memcpy%" "Kernel%" "Barrier%"
+	@printf "%-12s %-12s %-12s %-12s %-12s %-12s\n" "--------" "--------" "------" "-------" "-------" "--------"
+	@for size in 1024 4096 16384 65536 262144 1048576 4194304; do \
+		out=$$(./ring_allreduce 4 $$size 2>&1); \
+		t_ms=$$(echo "$$out" | grep "Total time" | awk '{print $$5}'); \
+		bw=$$(echo "$$out" | grep "BusBW" | awk '{print $$2}'); \
+		mcpy=$$(echo "$$out" | grep "breakdown" | sed 's/.*memcpy=//;s/%%.*//' ); \
+		kern=$$(echo "$$out" | grep "breakdown" | sed 's/.*kernel=//;s/%%.*//' ); \
+		barr=$$(echo "$$out" | grep "breakdown" | sed 's/.*barrier\/sync=//;s/%%.*//'); \
+		printf "%-12d %-12s %-12s %-12s %-12s %-12s\n" $$(($$size * 4)) "$${t_ms:-N/A}" "$${bw:-N/A}" "$${mcpy:-N/A}%%" "$${kern:-N/A}%%" "$${barr:-N/A}%%"; \
 	done
 
 clean:
 	rm -f ring_allreduce multi_gpu_ring nccl_benchmark
 
-.PHONY: all clean bench sweep
+.PHONY: all clean bench sweep sweep-ipc

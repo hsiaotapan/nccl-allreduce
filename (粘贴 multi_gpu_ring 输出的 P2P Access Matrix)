@@ -1,0 +1,26 @@
+
+---
+
+## 4. 关键结论
+
+1. (根据数据填写)
+2. (根据数据填写)
+3. (根据数据填写)
+
+---
+
+## 5. 面试可讲的技术故事
+
+### 故事 1: 为什么单卡 IPC 版本 barrier 占比这么高？
+- 因为 cudaMemcpy D2D 在同一 GPU 上走 copy engine，延迟极低（<1us for small chunk）
+- 而 process_barrier 用 usleep(1) 轮询 + __sync_add_and_fetch 原子操作，每次 barrier 最少 ~几十 us
+- 这说明 NCCL 的 GPU-side polling 设计的必要性
+
+### 故事 2: 大消息时 custom vs NCCL 的差距来源
+- 我们用独立的 memcpy + reduce kernel 两步，NCCL 是 fused 一步
+- 独立两步意味着多一次全局内存读+写（tmp buffer），bandwidth cost 多 ~50%
+- 所以理论上我们最多达到 NCCL 约 67% 的效率（2 trips vs 3 trips per element）
+
+### 故事 3: Pipeline 的实际效果
+- 填写: pipeline=1 vs pipeline=4 的对比数据
+- 如果差别不大，说明瓶颈不在 compute-communication overlap 而在其他地方
