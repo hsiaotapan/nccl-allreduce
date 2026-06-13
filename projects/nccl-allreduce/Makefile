@@ -10,7 +10,7 @@ all: ring_allreduce multi_gpu_ring
 with-nccl: ring_allreduce multi_gpu_ring nccl_benchmark
 
 ring_allreduce: ring_allreduce.cu
-	$(NVCC) $(NVCC_FLAGS) -arch=$(ARCH) -o $@ $<
+	$(NVCC) $(NVCC_FLAGS) -arch=$(ARCH) -o $@ $< -lpthread
 
 multi_gpu_ring: multi_gpu_ring.cu
 	$(NVCC) $(NVCC_FLAGS) -arch=$(ARCH) -o $@ $< -lpthread
@@ -55,7 +55,7 @@ sweep: with-nccl
 	done
 
 sweep-ipc: ring_allreduce
-	@echo "=== Single-GPU IPC Sweep (4 ranks) ==="
+	@echo "=== Single-GPU Thread Sweep (4 ranks) ==="
 	@printf "%-12s %-12s %-12s %-12s %-12s %-12s\n" "Size(B)" "Time(ms)" "BusBW" "Memcpy%" "Kernel%" "Barrier%"
 	@printf "%-12s %-12s %-12s %-12s %-12s %-12s\n" "--------" "--------" "------" "-------" "-------" "--------"
 	@for size in 1024 4096 16384 65536 262144 1048576 4194304; do \

@@ -3,11 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-#include <sys/mman.h>
-#include <sys/wait.h>
+#include <pthread.h>
 #include <sys/time.h>
-#include <unistd.h>
-#include <fcntl.h>
 #include <math.h>
 
 #define CHECK_CUDA(call)                                                         \
@@ -22,7 +19,6 @@
 
 // ============ CUDA Kernels ============
 
-// Basic reduce: dst[i] += src[i]
 __global__ void reduce_sum_kernel(float* dst, const float* src, int count) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < count) {
@@ -30,7 +26,6 @@ __global__ void reduce_sum_kernel(float* dst, const float* src, int count) {
     }
 }
 
-// Vectorized reduce using float4 for higher memory throughput
 __global__ void reduce_sum_vec4_kernel(float4* dst, const float4* src, int count4) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < count4) {
@@ -44,7 +39,6 @@ __global__ void reduce_sum_vec4_kernel(float4* dst, const float4* src, int count
     }
 }
 
-// Dispatch: use vectorized kernel when aligned
 static void launch_reduce(float* dst, const float* src, int count, cudaStream_t stream = 0) {
     if (count % 4 == 0 && ((uintptr_t)dst % 16 == 0) && ((uintptr_t)src % 16 == 0)) {
         int count4 = count / 4;
@@ -59,49 +53,40 @@ static void launch_reduce(float* dst, const float* src, int count, cudaStream_t 
     }
 }
 
-// ============ IPC Shared State ============
+// ============ Shared Context (thread-based) ============
 
-struct SharedState {
-    cudaIpcMemHandle_t handles[8]; // max 8 ranks
-};
-
-// Sense-reversing barrier — correct for multi-process shared memory
-struct ProcessBarrier {
-    volatile int count;
-    volatile int sense;
-};
-
-static void process_barrier(ProcessBarrier* bar, int num_ranks) {
-    int my_sense = bar->sense;
-    int arrived = __sync_add_and_fetch((int*)&bar->count, 1);
-
-    if (arrived == num_ranks) {
-        bar->count = 0;
-        __sync_synchronize();
-        bar->sense = 1 - my_sense;
-    } else {
-        while (bar->sense == my_sense) {
-            usleep(1);
-        }
-    }
-}
-
-// ============ Per-Rank Profiling Data ============
 struct RankProfile {
     double total_ms;
     double scatter_reduce_ms;
     double allgather_ms;
-    double memcpy_ms;   // cumulative memcpy time
-    double kernel_ms;   // cumulative kernel time
+    double memcpy_ms;
+    double kernel_ms;
 };
 
-// ============ Ring AllReduce Logic ============
+struct GlobalContext {
+    float* d_bufs[8];       // device buffer per rank (all on same GPU)
+    int num_ranks;
+    int count;
+    pthread_barrier_t barrier;
+    RankProfile profiles[8];
+};
 
-void run_rank(int rank, int num_ranks, int count, SharedState* shared,
-              ProcessBarrier* bar, RankProfile* profile) {
-    CHECK_CUDA(cudaSetDevice(0)); // Single GPU, multi-process
+struct ThreadArg {
+    int rank;
+    GlobalContext* ctx;
+};
 
+// ============ Ring AllReduce per-rank logic ============
+
+void* run_rank(void* arg) {
+    ThreadArg* targ = (ThreadArg*)arg;
+    int rank = targ->rank;
+    GlobalContext* ctx = targ->ctx;
+    int num_ranks = ctx->num_ranks;
+    int count = ctx->count;
     int chunk_size = count / num_ranks;
+
+    CHECK_CUDA(cudaSetDevice(0)); // All ranks on same GPU
 
     // Allocate device buffer
     float* d_buf;
@@ -114,24 +99,9 @@ void run_rank(int rank, int num_ranks, int count, SharedState* shared,
     }
     CHECK_CUDA(cudaMemcpy(d_buf, h_buf, count * sizeof(float), cudaMemcpyHostToDevice));
 
-    // Export IPC handle
-    cudaIpcMemHandle_t my_handle;
-    CHECK_CUDA(cudaIpcGetMemHandle(&my_handle, d_buf));
-    memcpy(&shared->handles[rank], &my_handle, sizeof(cudaIpcMemHandle_t));
-
-    // Barrier: all handles published
-    process_barrier(bar, num_ranks);
-
-    // Open all peer handles
-    float* peer_bufs[8];
-    for (int r = 0; r < num_ranks; r++) {
-        if (r == rank) {
-            peer_bufs[r] = d_buf;
-        } else {
-            CHECK_CUDA(cudaIpcOpenMemHandle((void**)&peer_bufs[r],
-                        shared->handles[r], cudaIpcMemLazyEnablePeerAccess));
-        }
-    }
+    // Publish buffer pointer (shared address space — threads)
+    ctx->d_bufs[rank] = d_buf;
+    pthread_barrier_wait(&ctx->barrier);
 
     // Temp buffer for receiving chunk
     float* d_tmp;
@@ -152,7 +122,7 @@ void run_rank(int rank, int num_ranks, int count, SharedState* shared,
     float total_kernel_ms = 0.0f;
 
     // Synchronize all ranks before timing
-    process_barrier(bar, num_ranks);
+    pthread_barrier_wait(&ctx->barrier);
     CHECK_CUDA(cudaDeviceSynchronize());
     CHECK_CUDA(cudaEventRecord(ev_start));
 
@@ -162,9 +132,9 @@ void run_rank(int rank, int num_ranks, int count, SharedState* shared,
         int send_chunk = (rank - step + num_ranks) % num_ranks;
         int prev_rank = (rank - 1 + num_ranks) % num_ranks;
 
-        // Timed memcpy
+        // Timed memcpy: copy chunk from prev rank's buffer
         CHECK_CUDA(cudaEventRecord(ev_cpy_start));
-        CHECK_CUDA(cudaMemcpy(d_tmp, peer_bufs[prev_rank] + send_chunk * chunk_size,
+        CHECK_CUDA(cudaMemcpy(d_tmp, ctx->d_bufs[prev_rank] + send_chunk * chunk_size,
                     chunk_size * sizeof(float), cudaMemcpyDeviceToDevice));
         CHECK_CUDA(cudaEventRecord(ev_cpy_end));
         CHECK_CUDA(cudaEventSynchronize(ev_cpy_end));
@@ -181,7 +151,7 @@ void run_rank(int rank, int num_ranks, int count, SharedState* shared,
         total_kernel_ms += ms;
 
         // Barrier between steps so peers see updated data
-        process_barrier(bar, num_ranks);
+        pthread_barrier_wait(&ctx->barrier);
     }
 
     CHECK_CUDA(cudaEventRecord(ev_scatter_done));
@@ -194,7 +164,7 @@ void run_rank(int rank, int num_ranks, int count, SharedState* shared,
         int offset = send_chunk * chunk_size;
 
         CHECK_CUDA(cudaEventRecord(ev_cpy_start));
-        CHECK_CUDA(cudaMemcpy(d_buf + offset, peer_bufs[prev_rank] + offset,
+        CHECK_CUDA(cudaMemcpy(d_buf + offset, ctx->d_bufs[prev_rank] + offset,
                     chunk_size * sizeof(float), cudaMemcpyDeviceToDevice));
         CHECK_CUDA(cudaEventRecord(ev_cpy_end));
         CHECK_CUDA(cudaEventSynchronize(ev_cpy_end));
@@ -202,7 +172,7 @@ void run_rank(int rank, int num_ranks, int count, SharedState* shared,
         CHECK_CUDA(cudaEventElapsedTime(&ms, ev_cpy_start, ev_cpy_end));
         total_memcpy_ms += ms;
 
-        process_barrier(bar, num_ranks);
+        pthread_barrier_wait(&ctx->barrier);
     }
 
     CHECK_CUDA(cudaEventRecord(ev_allgather_done));
@@ -214,11 +184,11 @@ void run_rank(int rank, int num_ranks, int count, SharedState* shared,
     CHECK_CUDA(cudaEventElapsedTime(&allgather_ms, ev_scatter_done, ev_allgather_done));
     CHECK_CUDA(cudaEventElapsedTime(&total_ms, ev_start, ev_allgather_done));
 
-    profile->total_ms = total_ms;
-    profile->scatter_reduce_ms = scatter_ms;
-    profile->allgather_ms = allgather_ms;
-    profile->memcpy_ms = total_memcpy_ms;
-    profile->kernel_ms = total_kernel_ms;
+    ctx->profiles[rank].total_ms = total_ms;
+    ctx->profiles[rank].scatter_reduce_ms = scatter_ms;
+    ctx->profiles[rank].allgather_ms = allgather_ms;
+    ctx->profiles[rank].memcpy_ms = total_memcpy_ms;
+    ctx->profiles[rank].kernel_ms = total_kernel_ms;
 
     // Verify correctness
     CHECK_CUDA(cudaMemcpy(h_buf, d_buf, count * sizeof(float), cudaMemcpyDeviceToHost));
@@ -249,14 +219,10 @@ void run_rank(int rank, int num_ranks, int count, SharedState* shared,
     CHECK_CUDA(cudaEventDestroy(ev_kern_start));
     CHECK_CUDA(cudaEventDestroy(ev_kern_end));
 
-    for (int r = 0; r < num_ranks; r++) {
-        if (r != rank) {
-            CHECK_CUDA(cudaIpcCloseMemHandle(peer_bufs[r]));
-        }
-    }
     CHECK_CUDA(cudaFree(d_tmp));
     CHECK_CUDA(cudaFree(d_buf));
     free(h_buf);
+    return NULL;
 }
 
 int main(int argc, char** argv) {
@@ -274,7 +240,7 @@ int main(int argc, char** argv) {
     count = (count / num_ranks) * num_ranks;
     int chunk_size = count / num_ranks;
 
-    printf("=== Ring AllReduce (CUDA IPC, single-GPU multi-process) ===\n");
+    printf("=== Ring AllReduce (single-GPU, multi-thread simulation) ===\n");
     printf("Ranks: %d, Elements: %d, Data size: %.2f MB\n",
            num_ranks, count, count * sizeof(float) / (1024.0f * 1024.0f));
     printf("Chunk size: %d floats (%.2f KB)\n",
@@ -284,36 +250,28 @@ int main(int argc, char** argv) {
     printf("Steps: %d (scatter-reduce) + %d (allgather) = %d total\n\n",
            num_ranks - 1, num_ranks - 1, 2 * (num_ranks - 1));
 
-    // Shared memory layout: SharedState + ProcessBarrier + RankProfile[num_ranks]
-    size_t shm_size = sizeof(SharedState) + sizeof(ProcessBarrier) + num_ranks * sizeof(RankProfile);
-    void* shm = mmap(NULL, shm_size, PROT_READ | PROT_WRITE,
-                     MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    memset(shm, 0, shm_size);
+    GlobalContext ctx;
+    ctx.num_ranks = num_ranks;
+    ctx.count = count;
+    memset(ctx.profiles, 0, sizeof(ctx.profiles));
+    pthread_barrier_init(&ctx.barrier, NULL, num_ranks);
 
-    SharedState* shared = (SharedState*)shm;
-    ProcessBarrier* bar = (ProcessBarrier*)((char*)shm + sizeof(SharedState));
-    RankProfile* profiles = (RankProfile*)((char*)bar + sizeof(ProcessBarrier));
+    pthread_t threads[8];
+    ThreadArg targs[8];
 
-    bar->count = 0;
-    bar->sense = 0;
-
-    // Fork processes
     for (int r = 0; r < num_ranks; r++) {
-        pid_t pid = fork();
-        if (pid == 0) {
-            run_rank(r, num_ranks, count, shared, bar, &profiles[r]);
-            exit(0);
-        }
+        targs[r].rank = r;
+        targs[r].ctx = &ctx;
+        pthread_create(&threads[r], NULL, run_rank, &targs[r]);
     }
-
     for (int r = 0; r < num_ranks; r++) {
-        wait(NULL);
+        pthread_join(threads[r], NULL);
     }
 
     // Performance summary
     double max_ms = 0;
     for (int r = 0; r < num_ranks; r++) {
-        if (profiles[r].total_ms > max_ms) max_ms = profiles[r].total_ms;
+        if (ctx.profiles[r].total_ms > max_ms) max_ms = ctx.profiles[r].total_ms;
     }
     double data_size_gb = (double)count * sizeof(float) / (1024.0 * 1024.0 * 1024.0);
     double algbw = data_size_gb / (max_ms / 1000.0);
@@ -324,15 +282,15 @@ int main(int argc, char** argv) {
     printf("AlgBW: %.3f GB/s\n", algbw);
     printf("BusBW: %.3f GB/s  (ideal = link_bw)\n", busbw);
     printf("Avg memcpy: %.2f ms, Avg kernel: %.2f ms\n",
-           profiles[0].memcpy_ms, profiles[0].kernel_ms);
+           ctx.profiles[0].memcpy_ms, ctx.profiles[0].kernel_ms);
 
     // Bottleneck analysis
-    double memcpy_pct = profiles[0].memcpy_ms / max_ms * 100.0;
-    double kernel_pct = profiles[0].kernel_ms / max_ms * 100.0;
+    double memcpy_pct = ctx.profiles[0].memcpy_ms / max_ms * 100.0;
+    double kernel_pct = ctx.profiles[0].kernel_ms / max_ms * 100.0;
     double barrier_pct = 100.0 - memcpy_pct - kernel_pct;
     printf("\nTime breakdown (rank 0): memcpy=%.1f%%, kernel=%.1f%%, barrier/sync=%.1f%%\n",
            memcpy_pct, kernel_pct, barrier_pct);
 
-    munmap(shm, shm_size);
+    pthread_barrier_destroy(&ctx.barrier);
     return 0;
 }
