@@ -1,9 +1,13 @@
 NVCC = nvcc
 NVCC_FLAGS = -O2 -std=c++17
 LDFLAGS_NCCL = -lnccl
-ARCH ?= sm_89
+ARCH ?= sm_100
 
-all: ring_allreduce multi_gpu_ring nccl_benchmark
+# Default: only build what doesn't need NCCL
+all: ring_allreduce multi_gpu_ring
+
+# Build with NCCL (AutoDL multi-GPU)
+with-nccl: ring_allreduce multi_gpu_ring nccl_benchmark
 
 ring_allreduce: ring_allreduce.cu
 	$(NVCC) $(NVCC_FLAGS) -arch=$(ARCH) -o $@ $<
@@ -20,11 +24,18 @@ bench: all
 	@echo ""
 	@echo "=== Multi-GPU Ring (pipeline=4) ==="
 	./multi_gpu_ring 0 4194304 4
+
+bench-nccl: with-nccl
+	@echo "=== Single GPU IPC (4 ranks, 4M floats) ==="
+	./ring_allreduce 4 4194304
+	@echo ""
+	@echo "=== Multi-GPU Ring (pipeline=4) ==="
+	./multi_gpu_ring 0 4194304 4
 	@echo ""
 	@echo "=== NCCL Baseline ==="
 	./nccl_benchmark 0 4194304 100
 
-sweep: multi_gpu_ring nccl_benchmark
+sweep: with-nccl
 	@echo "=== Bandwidth Sweep: Custom Ring vs NCCL ==="
 	@printf "%-12s %-12s %-12s %-12s %-12s %-8s\n" "Size(B)" "Custom(ms)" "NCCL(ms)" "Custom_BW" "NCCL_BW" "Ratio"
 	@printf "%-12s %-12s %-12s %-12s %-12s %-8s\n" "--------" "----------" "--------" "---------" "-------" "-----"
@@ -60,4 +71,4 @@ sweep-ipc: ring_allreduce
 clean:
 	rm -f ring_allreduce multi_gpu_ring nccl_benchmark
 
-.PHONY: all clean bench sweep sweep-ipc
+.PHONY: all with-nccl clean bench bench-nccl sweep sweep-ipc
