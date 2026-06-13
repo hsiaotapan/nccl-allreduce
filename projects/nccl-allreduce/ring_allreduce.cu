@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <sys/time.h>
@@ -79,7 +80,7 @@ static void process_barrier(ProcessBarrier* bar, int num_ranks) {
         __sync_synchronize();
         bar->sense = 1 - my_sense;
     } else {
-        while ((volatile int)bar->sense == my_sense) {
+        while (bar->sense == my_sense) {
             usleep(1);
         }
     }
