@@ -1,0 +1,4 @@
+git clone <your-repo>
+cd <your-repo>/projects/nccl-allreduce
+chmod +x run_autodl.sh
+bash run_autodl.sh 2>&1 | tee autodl_results.txt
