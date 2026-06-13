@@ -61,9 +61,6 @@ struct GlobalContext {
     int num_pipelines;  // number of sub-chunks for pipelining
     pthread_barrier_t barrier;
     double elapsed_ms[8];
-    // Per-rank profiling
-    double memcpy_ms[8];
-    double kernel_ms[8];
 };
 
 struct ThreadArg {
@@ -72,6 +69,14 @@ struct ThreadArg {
 };
 
 // ============ Ring AllReduce with Pipeline ============
+//
+// Scatter-reduce phase (step k, rank r):
+//   chunk_idx = (r - 1 - k + N) % N
+//   read prev_rank's chunk[chunk_idx], reduce into own chunk[chunk_idx]
+//
+// Allgather phase (step k, rank r):
+//   chunk_idx = (r - k + N) % N
+//   copy prev_rank's chunk[chunk_idx] into own chunk[chunk_idx]
 
 void* ring_allreduce_thread(void* arg) {
     ThreadArg* targ = (ThreadArg*)arg;
@@ -121,8 +126,9 @@ void* ring_allreduce_thread(void* arg) {
     CHECK_CUDA(cudaEventCreate(&ev_start));
     CHECK_CUDA(cudaEventCreate(&ev_end));
 
-    // Warmup P2P path
     int prev_rank = (rank - 1 + num_ranks) % num_ranks;
+
+    // Warmup P2P path
     for (int w = 0; w < 5; w++) {
         CHECK_CUDA(cudaMemcpyPeerAsync(d_tmp, rank,
                     ctx->d_bufs[prev_rank], prev_rank,
@@ -139,23 +145,23 @@ void* ring_allreduce_thread(void* arg) {
 
     // ============ Phase 1: Scatter-Reduce with Pipeline ============
     for (int step = 0; step < num_ranks - 1; step++) {
-        int recv_chunk = (rank - step - 1 + num_ranks) % num_ranks;
-        int send_chunk = (rank - step + num_ranks) % num_ranks;
+        int chunk_idx = (rank - 1 - step + num_ranks) % num_ranks;
+        int offset = chunk_idx * chunk_size;
 
         for (int p = 0; p < num_pipes; p++) {
             int pipe_offset = p * pipe_size;
 
-            // Async copy sub-chunk from prev rank
+            // Async copy sub-chunk from prev rank's same chunk
             CHECK_CUDA(cudaMemcpyPeerAsync(
                 d_tmp + pipe_offset, rank,
-                ctx->d_bufs[prev_rank] + send_chunk * chunk_size + pipe_offset, prev_rank,
+                ctx->d_bufs[prev_rank] + offset + pipe_offset, prev_rank,
                 pipe_size * sizeof(float), stream_cpy));
 
             // Synchronize copy before compute on this sub-chunk
             CHECK_CUDA(cudaStreamSynchronize(stream_cpy));
 
-            // Reduce into local buffer
-            launch_reduce(d_buf + recv_chunk * chunk_size + pipe_offset,
+            // Reduce into local buffer at same chunk index
+            launch_reduce(d_buf + offset + pipe_offset,
                          d_tmp + pipe_offset, pipe_size, stream_comp);
         }
 
@@ -165,8 +171,8 @@ void* ring_allreduce_thread(void* arg) {
 
     // ============ Phase 2: Allgather with Pipeline ============
     for (int step = 0; step < num_ranks - 1; step++) {
-        int send_chunk = (rank - step + num_ranks) % num_ranks;
-        int offset = send_chunk * chunk_size;
+        int chunk_idx = (rank - step + num_ranks) % num_ranks;
+        int offset = chunk_idx * chunk_size;
 
         for (int p = 0; p < num_pipes; p++) {
             int pipe_offset = p * pipe_size;

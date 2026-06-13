@@ -1,0 +1,59 @@
+
+### 分析
+
+**为什么 kernel 占 60% 而不是 memcpy？**
+- 单卡模拟中，D2D memcpy 走同一个 memory controller，带宽极高（~900 GB/s on 5070）
+- 但 4 个线程各自 launch reduce kernel 到同一个 GPU，SM 资源竞争导致 kernel 执行变慢
+- 这不是通信瓶颈，而是 **计算资源争抢** — 在真实多卡场景中不存在此问题
+
+**为什么 barrier 占 37%？**
+- `pthread_barrier_wait` 涉及 futex 系统调用 + 线程唤醒延迟
+- 每步 2 次 barrier（scatter + gather），6 步共 6 次 barrier
+- 每次 barrier ~300us，累计 ~1.8ms，占比 37% 合理
+- 这验证了 NCCL 使用 GPU-side polling 的设计动机
+
+**BusBW 4.77 GB/s 的意义？**
+- 在单卡上这个数字没有物理意义（不存在真实的 P2P 链路）
+- 它反映的是 "如果这些操作发生在真实多卡间，等效的链路利用率"
+- 真实多卡场景中，受限于 PCIe/NVLink 带宽，数值会不同
+
+---
+
+## 2. 多卡 Ring AllReduce vs NCCL (环境 B)
+
+### Sweep 结果
+
+| Size(B) | Custom(ms) | NCCL(ms) | Custom BusBW | NCCL BusBW | Ratio |
+|---------|-----------|----------|-------------|-----------|-------|
+| 1024    |           |          |             |           |       |
+| 4096    |           |          |             |           |       |
+| 16384   |           |          |             |           |       |
+| 65536   |           |          |             |           |       |
+| 262144  |           |          |             |           |       |
+| 1048576 |           |          |             |           |       |
+| 4194304 |           |          |             |           |       |
+| 16777216|           |          |             |           |       |
+
+### 分析
+
+#### 小消息 (<64KB)
+- 预期: 本实现比 NCCL 慢 5-10x
+- 原因: kernel launch overhead (~5-10us per launch) + CPU barrier 延迟 (~数十 us)
+- NCCL 优势: LL protocol 用 8B packet 做 inline reduce，单 kernel 完成整个 collective
+
+#### 大消息 (>1MB)
+- 预期: 达到 NCCL 60-80% BusBW
+- 原因: 算法相同（ring），差距来自：
+  1. NCCL 的 fused copy+reduce kernel 省一次全局内存读写
+  2. NCCL 用 GPU-side flag polling 做同步，无 CPU barrier 开销
+  3. NCCL 用多 channel 并行利用全部链路带宽
+
+#### 带宽利用率
+- PCIe Gen4 x16 理论峰值: 32 GB/s per direction
+- NVLink (如果有): 填写峰值
+- 实测 NCCL BusBW / 理论峰值 = 填写%
+
+---
+
+## 3. P2P Topology
+
