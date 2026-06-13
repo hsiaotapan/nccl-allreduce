@@ -39,7 +39,7 @@ __global__ void reduce_sum_vec4_kernel(float4* dst, const float4* src, int count
     }
 }
 
-static void launch_reduce(float* dst, const float* src, int count, cudaStream_t stream = 0) {
+static void launch_reduce(float* dst, const float* src, int count, cudaStream_t stream) {
     if (count % 4 == 0 && ((uintptr_t)dst % 16 == 0) && ((uintptr_t)src % 16 == 0)) {
         int count4 = count / 4;
         dim3 block(256);
@@ -77,6 +77,17 @@ struct ThreadArg {
 };
 
 // ============ Ring AllReduce per-rank logic ============
+//
+// Ring AllReduce scatter-reduce phase:
+//   At step k, rank r:
+//     - reads chunk index (r - 1 - k + N) % N from rank (r - 1 + N) % N
+//     - reduces it into its OWN chunk at the SAME index (r - 1 - k + N) % N
+//   After N-1 steps, rank r's chunk index r contains the global sum for that chunk.
+//
+// Ring AllReduce allgather phase:
+//   At step k, rank r:
+//     - reads chunk index (r - k + N) % N from rank (r - 1 + N) % N
+//     - copies it into its own buffer at the same index
 
 void* run_rank(void* arg) {
     ThreadArg* targ = (ThreadArg*)arg;
@@ -88,6 +99,10 @@ void* run_rank(void* arg) {
 
     CHECK_CUDA(cudaSetDevice(0)); // All ranks on same GPU
 
+    // Each thread uses its own stream to avoid default-stream serialization
+    cudaStream_t stream;
+    CHECK_CUDA(cudaStreamCreate(&stream));
+
     // Allocate device buffer
     float* d_buf;
     CHECK_CUDA(cudaMalloc(&d_buf, count * sizeof(float)));
@@ -97,7 +112,8 @@ void* run_rank(void* arg) {
     for (int i = 0; i < count; i++) {
         h_buf[i] = (float)(rank + 1);
     }
-    CHECK_CUDA(cudaMemcpy(d_buf, h_buf, count * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpyAsync(d_buf, h_buf, count * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
 
     // Publish buffer pointer (shared address space — threads)
     ctx->d_bufs[rank] = d_buf;
@@ -121,53 +137,60 @@ void* run_rank(void* arg) {
     float total_memcpy_ms = 0.0f;
     float total_kernel_ms = 0.0f;
 
+    int prev_rank = (rank - 1 + num_ranks) % num_ranks;
+
     // Synchronize all ranks before timing
     pthread_barrier_wait(&ctx->barrier);
-    CHECK_CUDA(cudaDeviceSynchronize());
-    CHECK_CUDA(cudaEventRecord(ev_start));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    CHECK_CUDA(cudaEventRecord(ev_start, stream));
 
     // ============ Phase 1: Scatter-Reduce ============
+    // At step k, rank r:
+    //   chunk_idx = (r - 1 - k + N) % N
+    //   read prev_rank's chunk[chunk_idx] into tmp
+    //   reduce: my chunk[chunk_idx] += tmp
     for (int step = 0; step < num_ranks - 1; step++) {
-        int recv_chunk = (rank - step - 1 + num_ranks) % num_ranks;
-        int send_chunk = (rank - step + num_ranks) % num_ranks;
-        int prev_rank = (rank - 1 + num_ranks) % num_ranks;
+        int chunk_idx = (rank - 1 - step + num_ranks) % num_ranks;
+        int offset = chunk_idx * chunk_size;
 
-        // Timed memcpy: copy chunk from prev rank's buffer
-        CHECK_CUDA(cudaEventRecord(ev_cpy_start));
-        CHECK_CUDA(cudaMemcpy(d_tmp, ctx->d_bufs[prev_rank] + send_chunk * chunk_size,
-                    chunk_size * sizeof(float), cudaMemcpyDeviceToDevice));
-        CHECK_CUDA(cudaEventRecord(ev_cpy_end));
-        CHECK_CUDA(cudaEventSynchronize(ev_cpy_end));
+        // Copy chunk from prev rank's buffer
+        CHECK_CUDA(cudaEventRecord(ev_cpy_start, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_tmp, ctx->d_bufs[prev_rank] + offset,
+                    chunk_size * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        CHECK_CUDA(cudaEventRecord(ev_cpy_end, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
         float ms;
         CHECK_CUDA(cudaEventElapsedTime(&ms, ev_cpy_start, ev_cpy_end));
         total_memcpy_ms += ms;
 
-        // Timed reduce kernel
-        CHECK_CUDA(cudaEventRecord(ev_kern_start));
-        launch_reduce(d_buf + recv_chunk * chunk_size, d_tmp, chunk_size);
-        CHECK_CUDA(cudaEventRecord(ev_kern_end));
-        CHECK_CUDA(cudaEventSynchronize(ev_kern_end));
+        // Reduce: my_buf[chunk_idx] += tmp
+        CHECK_CUDA(cudaEventRecord(ev_kern_start, stream));
+        launch_reduce(d_buf + offset, d_tmp, chunk_size, stream);
+        CHECK_CUDA(cudaEventRecord(ev_kern_end, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
         CHECK_CUDA(cudaEventElapsedTime(&ms, ev_kern_start, ev_kern_end));
         total_kernel_ms += ms;
 
-        // Barrier between steps so peers see updated data
+        // Barrier: all ranks must complete this step before next
         pthread_barrier_wait(&ctx->barrier);
     }
 
-    CHECK_CUDA(cudaEventRecord(ev_scatter_done));
-    CHECK_CUDA(cudaEventSynchronize(ev_scatter_done));
+    CHECK_CUDA(cudaEventRecord(ev_scatter_done, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
 
     // ============ Phase 2: Allgather ============
+    // At step k, rank r:
+    //   chunk_idx = (r - k + N) % N
+    //   copy prev_rank's chunk[chunk_idx] into my chunk[chunk_idx]
     for (int step = 0; step < num_ranks - 1; step++) {
-        int send_chunk = (rank - step + num_ranks) % num_ranks;
-        int prev_rank = (rank - 1 + num_ranks) % num_ranks;
-        int offset = send_chunk * chunk_size;
+        int chunk_idx = (rank - step + num_ranks) % num_ranks;
+        int offset = chunk_idx * chunk_size;
 
-        CHECK_CUDA(cudaEventRecord(ev_cpy_start));
-        CHECK_CUDA(cudaMemcpy(d_buf + offset, ctx->d_bufs[prev_rank] + offset,
-                    chunk_size * sizeof(float), cudaMemcpyDeviceToDevice));
-        CHECK_CUDA(cudaEventRecord(ev_cpy_end));
-        CHECK_CUDA(cudaEventSynchronize(ev_cpy_end));
+        CHECK_CUDA(cudaEventRecord(ev_cpy_start, stream));
+        CHECK_CUDA(cudaMemcpyAsync(d_buf + offset, ctx->d_bufs[prev_rank] + offset,
+                    chunk_size * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        CHECK_CUDA(cudaEventRecord(ev_cpy_end, stream));
+        CHECK_CUDA(cudaStreamSynchronize(stream));
         float ms;
         CHECK_CUDA(cudaEventElapsedTime(&ms, ev_cpy_start, ev_cpy_end));
         total_memcpy_ms += ms;
@@ -175,8 +198,8 @@ void* run_rank(void* arg) {
         pthread_barrier_wait(&ctx->barrier);
     }
 
-    CHECK_CUDA(cudaEventRecord(ev_allgather_done));
-    CHECK_CUDA(cudaEventSynchronize(ev_allgather_done));
+    CHECK_CUDA(cudaEventRecord(ev_allgather_done, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
 
     // Compute phase timings
     float scatter_ms, allgather_ms, total_ms;
@@ -191,7 +214,8 @@ void* run_rank(void* arg) {
     ctx->profiles[rank].kernel_ms = total_kernel_ms;
 
     // Verify correctness
-    CHECK_CUDA(cudaMemcpy(h_buf, d_buf, count * sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpyAsync(h_buf, d_buf, count * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CHECK_CUDA(cudaStreamSynchronize(stream));
     float expected = (float)(num_ranks * (num_ranks + 1)) / 2.0f;
     int errors = 0;
     for (int i = 0; i < count; i++) {
@@ -219,6 +243,7 @@ void* run_rank(void* arg) {
     CHECK_CUDA(cudaEventDestroy(ev_kern_start));
     CHECK_CUDA(cudaEventDestroy(ev_kern_end));
 
+    CHECK_CUDA(cudaStreamDestroy(stream));
     CHECK_CUDA(cudaFree(d_tmp));
     CHECK_CUDA(cudaFree(d_buf));
     free(h_buf);
